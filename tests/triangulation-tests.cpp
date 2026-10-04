@@ -1,0 +1,351 @@
+#include "algorithm/visibility/naive_visibility.h"
+#include "support/assertions.h"
+#include "support/triangulation_checks.h"
+#include "support/unimonotone_fixture.h"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <initializer_list>
+#include <numeric>
+#include <random>
+#include <span>
+#include <utility>
+#include <vector>
+
+using namespace chazelle;
+
+namespace {
+
+UnimonotoneDecomposition one_polygon(std::span<const Point> points) {
+    UnimonotoneDecomposition result;
+    UnimonotonePolygon polygon;
+    polygon.vertices.resize(points.size());
+    std::iota(polygon.vertices.begin(), polygon.vertices.end(), 0);
+    Exact area = 0;
+    polygon.top_vertex = 0;
+    polygon.bottom_vertex = 0;
+    for (std::size_t vertex = 0; vertex < points.size(); ++vertex) {
+        const Point& a = points[vertex];
+        const Point& b = points[(vertex + 1) % points.size()];
+        area += a.x * b.y - a.y * b.x;
+        if (test::triangle_height(a) > test::triangle_height(points[polygon.top_vertex]))
+            polygon.top_vertex = vertex;
+        if (test::triangle_height(a) < test::triangle_height(points[polygon.bottom_vertex]))
+            polygon.bottom_vertex = vertex;
+    }
+    if (area > 0)
+        std::reverse(polygon.vertices.begin(), polygon.vertices.end());
+    result.polygons.push_back(std::move(polygon));
+    return result;
+}
+
+Exact raw_orientation(const Point& a, const Point& b, const Point& c) {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+using Corners = std::array<std::size_t, 3>;
+
+struct PrintedRun {
+    std::vector<Corners> triangles;
+    std::size_t remaining = 0;
+    Corners cycle{};
+};
+
+PrintedRun run_printed_algorithm(std::span<const Point> points, std::size_t cap) {
+    const std::size_t count = points.size();
+    std::vector<std::size_t> next(count);
+    std::vector<std::size_t> previous(count);
+    std::size_t top = 0;
+    std::size_t bottom = 0;
+    for (std::size_t vertex = 0; vertex < count; ++vertex) {
+        next[vertex] = (vertex + 1) % count;
+        previous[vertex] = vertex == 0 ? count - 1 : vertex - 1;
+        if (points[vertex].y > points[top].y)
+            top = vertex;
+        if (points[vertex].y < points[bottom].y)
+            bottom = vertex;
+    }
+    const std::size_t first = 0;
+    const std::size_t start = next[top] == bottom ? bottom : top;
+    PrintedRun run;
+    run.remaining = count;
+    std::size_t current = next[start];
+    for (std::size_t tests = 0; run.remaining >= 3 && tests < cap; ++tests) {
+        const std::size_t before = previous[current];
+        const std::size_t after = next[current];
+        if (raw_orientation(points[before], points[current], points[after]) <= 0) {
+            run.triangles.push_back({before, current, after});
+            const std::size_t save = previous[current];
+            next[before] = after;
+            previous[after] = before;
+            current = current == first ? next[first] : save;
+            --run.remaining;
+        } else {
+            current = next[current];
+        }
+    }
+    run.cycle = {current, next[current], next[next[current]]};
+    return run;
+}
+
+struct PrintedFailure {
+    std::vector<Corners> triangles;
+    Corners enclosing;
+    std::size_t enclosed;
+    std::array<Exact, 3> sides;
+    Exact cycle_orientation;
+    Exact triangle_area;
+    Exact polygon_area;
+};
+
+void check_printed_failure(std::span<const Point> points, const PrintedFailure& expected) {
+    const PrintedRun run = run_printed_algorithm(points, 8 * points.size());
+    assert(run.triangles == expected.triangles &&
+           std::find(run.triangles.begin(), run.triangles.end(), expected.enclosing) !=
+               run.triangles.end());
+    const auto& [a, b, c] = expected.enclosing;
+    const Point& p = points[expected.enclosed];
+    assert(raw_orientation(points[a], points[b], p) == expected.sides[0] &&
+           raw_orientation(points[b], points[c], p) == expected.sides[1] &&
+           raw_orientation(points[c], points[a], p) == expected.sides[2] &&
+           expected.sides[0] < 0 && expected.sides[1] < 0 && expected.sides[2] < 0 &&
+           test::triangle_orientation(points[a], points[b], p) < 0 &&
+           test::triangle_orientation(points[b], points[c], p) < 0 &&
+           test::triangle_orientation(points[c], points[a], p) < 0 &&
+           "[FM84 Algorithm 3 tex 448-453]: the printed step emits an ear around a vertex");
+    Exact polygon_area = 0;
+    for (std::size_t vertex = 0; vertex < points.size(); ++vertex) {
+        const Point& u = points[vertex];
+        const Point& v = points[(vertex + 1) % points.size()];
+        polygon_area -= u.x * v.y - u.y * v.x;
+    }
+    Exact triangle_area = 0;
+    for (const auto& [u, v, w] : run.triangles)
+        triangle_area -= raw_orientation(points[u], points[v], points[w]);
+    assert(polygon_area == expected.polygon_area && triangle_area == expected.triangle_area &&
+           triangle_area > polygon_area &&
+           "[FM84 Algorithm 3 tex 448-457]: the emitted triangles overlap or extend outside "
+           "the polygon");
+    const auto& [u, v, w] = run.cycle;
+    assert(run.remaining == 3 &&
+           raw_orientation(points[u], points[v], points[w]) == expected.cycle_orientation &&
+           expected.cycle_orientation > 0 &&
+           "[FM84 Algorithm 3 tex 424, 447, 456-457]: the remaining triangle turns "
+           "counterclockwise, so each of its three angles tests reflex and the printed loop "
+           "never terminates");
+}
+
+std::vector<Point> labelled(std::initializer_list<std::pair<Exact, Exact>> coordinates) {
+    std::vector<Point> points;
+    for (const auto& [x, y] : coordinates)
+        points.push_back({x, y, points.size()});
+    return points;
+}
+
+void check_endpoint_backtracking() {
+    const std::vector<Point> points{{0, 8, 0}, {6, 6, 1}, {4, 4, 2}, {1, 2, 3}, {0, 0, 4}};
+    const auto result = triangulate_unimonotone(points, one_polygon(points));
+    test::check_triangulation(points, result);
+    assert((result.triangles[0].vertices == std::array<std::size_t, 3>{0, 1, 2}));
+    assert((result.triangles[1].vertices == std::array<std::size_t, 3>{0, 2, 3}));
+    assert((result.triangles[2].vertices == std::array<std::size_t, 3>{0, 3, 4}));
+    assert(test::triangle_orientation(points[4], points[0], points[3]) < 0 &&
+           test::triangle_orientation(points[0], points[2], points[3]) < 0 &&
+           test::triangle_orientation(points[2], points[4], points[3]) < 0 &&
+           "[FM84 Algorithm 3 printed backtrack]: removing vertex 0 would enclose vertex 3");
+    check_printed_failure(points, {{{0, 1, 2}, {4, 0, 2}}, {4, 0, 2}, 3, {-8, -20, -4}, 4, 48, 44});
+}
+
+void check_forward_jump_to_extremum() {
+    const auto points = labelled({{3, 3}, {2, 0}, {-2, 8}, {0, 5}, {1, 4}});
+    const auto result = triangulate_unimonotone(points, one_polygon(points));
+    test::check_triangulation(points, result);
+    assert((result.triangles[0].vertices == std::array<std::size_t, 3>{4, 0, 1}));
+    assert((result.triangles[1].vertices == std::array<std::size_t, 3>{3, 4, 1}));
+    assert((result.triangles[2].vertices == std::array<std::size_t, 3>{2, 3, 1}));
+    check_printed_failure(points, {{{4, 0, 1}, {4, 1, 2}}, {4, 1, 2}, 3, {-3, -4, -1}, 1, 15, 14});
+}
+
+void check_every_list_head() {
+    const std::array<std::pair<Exact, Exact>, 6> hexagon{
+        {{-2, 1}, {-9, 5}, {-10, 6}, {-1, 9}, {0, 10}, {2, 0}}};
+    const std::vector<Corners> corrected{{5, 0, 1}, {5, 1, 2}, {5, 2, 3}, {5, 3, 4}};
+    for (std::size_t head = 0; head < hexagon.size(); ++head) {
+        std::vector<Point> points;
+        for (std::size_t vertex = 0; vertex < hexagon.size(); ++vertex) {
+            const auto& [x, y] = hexagon[(vertex + head) % hexagon.size()];
+            points.push_back({x, y, vertex});
+        }
+        const auto label = [&](std::size_t original) {
+            return (original + hexagon.size() - head) % hexagon.size();
+        };
+        const auto relabel = [&](const Corners& corners) {
+            return Corners{label(corners[0]), label(corners[1]), label(corners[2])};
+        };
+        const auto result = triangulate_unimonotone(points, one_polygon(points));
+        test::check_triangulation(points, result);
+        assert(result.triangles.size() == corrected.size());
+        for (std::size_t index = 0; index < corrected.size(); ++index)
+            assert(result.triangles[index].vertices == relabel(corrected[index]));
+        PrintedFailure expected =
+            head == 0 ? PrintedFailure{{{5, 0, 1}, {5, 1, 2}, {4, 5, 2}}, {4, 5, 2}, 3,
+                                       {-12, -90, -6}, 6, 123, 117}
+                      : PrintedFailure{{{5, 0, 1}, {4, 5, 1}, {4, 1, 2}}, {4, 5, 1}, 3,
+                                       {-12, -84, -4}, 6, 123, 117};
+        for (auto& triangle : expected.triangles)
+            triangle = relabel(triangle);
+        expected.enclosing = relabel(expected.enclosing);
+        expected.enclosed = label(expected.enclosed);
+        check_printed_failure(points, expected);
+    }
+}
+
+void check_chain_orders() {
+    const std::vector<std::vector<Point>> fixtures{
+        {{0, 0, 0}, {4, 2, 1}, {0, 4, 2}},
+        {{0, 0, 0}, {3, 1, 1}, {1, 2, 2}, {5, 3, 3}, {1, 4, 4}, {6, 5, 5}, {0, 6, 6}},
+        {{0, 0, 0}, {1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {0, 5, 4}},
+        {{0, 0, 0}, {3, 1, 1}, {3, 2, 2}, {3, 3, 3}, {2, 4, 4}, {0, 5, 5}}};
+    for (const auto& fixture : fixtures) {
+        for (bool reverse : {false, true}) {
+            for (bool reflect : {false, true}) {
+                for (std::size_t first = 0; first < fixture.size(); ++first) {
+                    auto points = fixture;
+                    if (reverse)
+                        std::reverse(points.begin(), points.end());
+                    std::rotate(points.begin(), points.begin() + static_cast<std::ptrdiff_t>(first),
+                                points.end());
+                    for (std::size_t vertex = 0; vertex < points.size(); ++vertex) {
+                        points[vertex].index = SOS_NONE - 97 + vertex;
+                        if (reflect)
+                            points[vertex].x = -points[vertex].x;
+                    }
+                    const auto partition = one_polygon(points);
+                    const auto result = triangulate_unimonotone(points, partition);
+                    test::check_triangulation(points, result);
+                    auto rotated = partition;
+                    auto& boundary = rotated.polygons[0].vertices;
+                    std::rotate(boundary.begin(), boundary.begin() + 1, boundary.end());
+                    const auto other = triangulate_unimonotone(points, rotated);
+                    assert(other.triangles.size() == result.triangles.size());
+                    for (std::size_t index = 0; index < result.triangles.size(); ++index)
+                        assert(other.triangles[index].vertices == result.triangles[index].vertices);
+                }
+            }
+        }
+    }
+    std::mt19937 random(1601984);
+    std::size_t forward = 0;
+    for (std::size_t sample = 0; sample < 250; ++sample) {
+        const std::size_t count = 3 + random() % 25;
+        std::vector<Point> points{{0, 0, 0}};
+        for (std::size_t vertex = 1; vertex + 1 < count; ++vertex)
+            points.push_back({Exact(1 + random() % 40) / 7, Exact(vertex), vertex});
+        points.push_back({0, Exact(count), count - 1});
+        if (sample % 2 == 0)
+            std::reverse(points.begin(), points.end());
+        for (std::size_t vertex = 0; vertex < count; ++vertex)
+            points[vertex].index = vertex + 71;
+        const auto result = triangulate_unimonotone(points, one_polygon(points));
+        forward += result.work.forward_steps;
+        test::check_triangulation(points, result);
+    }
+    assert(forward > 0);
+}
+
+void check_trapezoid_pipeline() {
+    const std::vector<std::vector<Point>> fixtures{
+        {{0, 0, 0}, {4, 0, 1}, {4, 4, 2}, {0, 4, 3}},
+        {{0, 0, 0}, {2, 0, 1}, {4, 0, 2}, {4, 2, 3}, {4, 4, 4}, {0, 4, 5}},
+        {{0, 0, 0}, {6, 0, 1}, {6, 6, 2}, {4, 6, 3}, {4, 2, 4}, {2, 2, 5}, {2, 6, 6}, {0, 6, 7}},
+        {{0, -3, 0},
+         {0, 2, 1},
+         {1, 8, 2},
+         {9, 9, 3},
+         {8, 3, 4},
+         {8, -2, 5},
+         {6, 0, 6},
+         {4, 4, 7},
+         {2, 1, 8}}};
+    for (const auto& fixture : fixtures) {
+        for (bool reverse : {false, true}) {
+            for (std::size_t first = 0; first < fixture.size(); ++first) {
+                auto points = fixture;
+                if (reverse)
+                    std::reverse(points.begin(), points.end());
+                std::rotate(points.begin(), points.begin() + static_cast<std::ptrdiff_t>(first),
+                            points.end());
+                for (std::size_t vertex = 0; vertex < points.size(); ++vertex)
+                    points[vertex].index = vertex + 113;
+                const Polygon curve(points);
+                std::vector<std::size_t> identity(points.size());
+                std::iota(identity.begin(), identity.end(), 0);
+                const auto trapezoids =
+                    extract_trapezoids(curve, build_full_visibility_map(curve), identity);
+                test::check_triangulation(points, triangulate_trapezoids(points, trapezoids));
+                if (first == 0)
+                    test::check_triangulation(points, triangulate_polygon(points));
+            }
+        }
+    }
+    auto points = fixtures.back();
+    for (auto& point : points) {
+        point.x *= Exact(0x1p-400);
+        point.y *= Exact(0x1p400);
+    }
+    test::check_triangulation(points, triangulate_polygon(points));
+    for (std::size_t size : {1U, 2U, 3U, 5U, 17U, 31U}) {
+        const auto input = test::alternating_chains(size);
+        test::check_triangulation(input.vertices,
+                                  triangulate_trapezoids(input.vertices, input.trapezoids), false);
+    }
+}
+
+void check_premises() {
+    const std::vector<Point> points{{0, 8, 0}, {6, 6, 1}, {4, 4, 2}, {1, 2, 3}, {0, 0, 4}};
+    const auto valid = one_polygon(points);
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        invalid.polygons.clear();
+        triangulate_unimonotone(points, invalid);
+    });
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        invalid.polygons[0].vertices[1] = points.size();
+        triangulate_unimonotone(points, invalid);
+    });
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        invalid.polygons[0].vertices[1] = 0;
+        triangulate_unimonotone(points, invalid);
+    });
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        invalid.polygons[0].top_vertex = 1;
+        triangulate_unimonotone(points, invalid);
+    });
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        std::reverse(invalid.polygons[0].vertices.begin(), invalid.polygons[0].vertices.end());
+        triangulate_unimonotone(points, invalid);
+    });
+    test::require_assertion_abort([&] {
+        auto invalid = valid;
+        std::swap(invalid.polygons[0].vertices[1], invalid.polygons[0].vertices[2]);
+        triangulate_unimonotone(points, invalid);
+    });
+}
+
+}
+
+int main() {
+    check_endpoint_backtracking();
+    check_forward_jump_to_extremum();
+    check_every_list_head();
+    check_chain_orders();
+    check_trapezoid_pipeline();
+    check_premises();
+    std::puts("[FM84 Algorithm 3 tests]: all passed");
+}
