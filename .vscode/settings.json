@@ -1,0 +1,9 @@
+{
+  "C_Cpp.clang_format_path": "${workspaceFolder}/.venv/bin/clang-format",
+  "C_Cpp.codeAnalysis.clangTidy.enabled": true,
+  "C_Cpp.codeAnalysis.clangTidy.path": "${workspaceFolder}/.venv/bin/clang-tidy",
+  "[cpp]": {
+    "editor.defaultFormatter": "ms-vscode.cpptools",
+    "editor.formatOnSave": true
+  }
+}

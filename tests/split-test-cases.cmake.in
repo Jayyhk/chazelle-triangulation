@@ -1,0 +1,15 @@
+execute_process(
+    COMMAND "@SPLIT_EXECUTABLE@" --list
+    OUTPUT_VARIABLE split_cases
+    RESULT_VARIABLE split_result)
+if(NOT split_result EQUAL 0)
+    add_test("@SPLIT_NAME@" "@SPLIT_EXECUTABLE@" --list)
+    return()
+endif()
+string(REPLACE "\n" ";" split_cases "${split_cases}")
+foreach(split_case IN LISTS split_cases)
+    if(split_case)
+        add_test("@SPLIT_NAME@:${split_case}" "@SPLIT_EXECUTABLE@" "${split_case}")
+        set_tests_properties("@SPLIT_NAME@:${split_case}" PROPERTIES TIMEOUT 0)
+    endif()
+endforeach()
